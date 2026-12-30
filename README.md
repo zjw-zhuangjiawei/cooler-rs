@@ -25,6 +25,9 @@ plus the `cooler-rs` command-line tool for Hi-C analysis.
       `_boundaries.bed`, `_boundaries.gff`, `_domains.bed` and
       `_score.bedgraph`; runs genome-wide, and takes `--chromosomes` for a
       subset.
+  - `cooler-rs hitad` — genome-wide hierarchical TAD calling, a TADLib HiTAD
+    port with multi-replicate consensus; reads metadata and writes 4-column
+    domains (`chrom start end level`).
   - `cooler-rs convert` — format conversion (e.g. `--from dense-txt`, a dense
     N×N text matrix to `.cool`).
   - `cooler-rs zoomify` — coarsen a single-resolution `.cool` into a
@@ -93,6 +96,10 @@ cargo run --release -- call-tad ontad /tmp/toy.cool --chr chr1 -o out
 # DomainCaller TAD calling (TADLib port; writes .domains + .DIs.bedGraph)
 cargo run --release -- call-tad domaincaller /tmp/toy.cool --chr chr1 -o out
 
+# Genome-wide hierarchical domains (TADLib HiTAD port)
+cargo run --release -- hitad -d datasets.txt -O domains.txt --maxsize 4000000
+# Optional worker threads: --cpu-core 8 (default: 1)
+
 # Armatus TAD calling (multiresolution; writes .consensus.txt)
 cargo run --release -- call-tad armatus /tmp/toy.cool --chr chr1 --gamma 0.5 -o out
 
@@ -121,6 +128,13 @@ cargo run --release -- call-tad hicexplorer /tmp/toy.cool --norm weight \
     --min-depth 60000 --max-depth 180000 --step 20000 -o TADs
 ```
 
+The HiTAD `datasets.txt` metadata uses `res:<resolution>` lines followed by
+`<replicate-label>:<cool-or-mcool-path>` rows. Multi-resolution `.mcool` paths
+may include `::/resolutions/<resolution>`. HiTAD score caches are isolated per
+chromosome; TADLib's Python `maxCore` mutable default can reuse scores across
+chromosomes when coordinate pairs collide, so exact domain-output parity for
+that behavior remains under investigation.
+
 Run `cooler-rs <COMMAND> --help` for the full option list of each subcommand.
 
 ### Examples
@@ -145,6 +159,7 @@ link statically without a system HDF5.
 | `mcool`           | `.mcool` multi-resolution container |
 | `ontad`           | OnTAD hierarchical TAD algorithm    |
 | `domaincaller`    | TADLib DomainCaller port (Dixon et al., 2012) |
+| `hitad`           | whole-genome hierarchical domain calling and replicate consensus |
 | `armatus`         | Armatus 2.3 multiresolution TAD port (Filippova et al., 2014) |
 | `findtads`        | hicFindTADs TAD-separation score and boundary caller |
 | `balance`         | iterative-correction matrix balancing (port of `cooler balance`) |
