@@ -8,3 +8,10 @@
 
 # Local docker registry prefix, sourced by scripts/generate_*_fixture.sh
 /.env
+
+# Local-only agent and documentation files
+/.agents/
+/docs/
+
+# Local job submission scripts
+/slurm/
