@@ -40,7 +40,7 @@ pub const SQRT_2_PI: f64 = 2.50662827463;
 /// The interface pomegranate's HMM needs from a state's emission model:
 /// score a symbol, collect weighted sufficient statistics (E step) and
 /// re-estimate parameters from them (M step).
-pub trait Emission {
+pub trait Emission: Send + Sync {
     /// Log probability of a single symbol.
     fn log_probability(&self, x: f64) -> f64;
     /// Accumulate sufficient statistics over `xs`, each weighted by `weights`.

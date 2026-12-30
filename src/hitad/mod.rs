@@ -8,32 +8,35 @@
 //!    automatically (the CLI `--minimum-chrom-size`);
 //! 2. [`Genome::learning`] trains one shared HMM per dataset (Baum-Welch on
 //!    the non-zero DI segments of all its chromosomes);
-//! 3. [`Genome::call_domains`] runs the hierarchical
-//!    [`Chrom::call_hier_domain`] per chromosome, merges replicates through
-//!    the `MultiReps` layer and keeps the minimum-resolution results;
+//! 3. [`Genome::call_domains_with_threads`] runs the hierarchical domain
+//!    caller per chromosome with a chromosome-local score cache (chromosomes
+//!    can run in parallel); this intentionally avoids TADLib Python's mutable
+//!    default-cache reuse across chromosomes, so exact domain parity for that
+//!    behavior remains unresolved. Replicates are merged through `MultiReps`
+//!    in metadata order, and only minimum-resolution results are kept;
+//!    [`Genome::call_domains`] is the single-threaded entry point;
 //! 4. [`Genome::di_track`] exposes the per-chromosome DI tracks.
 //!
 //! Not ported: the `bins/DIs` column write-back (the DIs stay in memory,
 //! `di_track` reads them out), the pickle caches (everything is in memory)
-//! and the `plot` layer. Multi-replicate consensus (`repAligner` and the
-//! cross-replicate `MultiReps` correction) is also not ported;
-//! single-replicate datasets take the identity path of
-//! `MultiReps.callDomain`, which is the same code TADLib runs for one
-//! replicate.
+//! and the `plot` layer.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::cooler::Cooler;
 use crate::error::{Error, Result};
 use crate::mcool::Mcool;
 
-use crate::domaincaller::aligner::{hier_format, Domain, DomainSet, Node, Region};
+use crate::domaincaller::aligner::Domain;
 use crate::domaincaller::chrom::Chrom;
+
+mod multirep;
 
 /// One dataset row of the hitad metadata file: (resolution, replicate
 /// label, path to the `.cool`/`.mcool`).
 pub type Dataset = (u64, String, String);
+type ChromTasks = BTreeMap<u64, BTreeMap<String, Chrom>>;
 
 /// Default max domain size in bp (`scripts/hitad --maxsize`).
 pub const DEFAULT_MAXSIZE: u64 = 4_000_000;
@@ -51,7 +54,7 @@ pub struct Genome {
     /// Chromosomes in cooler file order (from the first dataset).
     chrom_order: Vec<String>,
     /// chrom -> resolution -> replicate -> `Chrom`.
-    data: BTreeMap<String, BTreeMap<u64, BTreeMap<String, Chrom>>>,
+    data: BTreeMap<String, ChromTasks>,
     /// (resolution, replicate) -> [(chrom, size)] in cooler order, for
     /// `di_track` (which emits zeros for excluded chromosomes, as the CLI
     /// writes into `bins/DIs`).
@@ -108,7 +111,7 @@ impl Genome {
         // Pass 2: load each included chromosome as a `Chrom` (the balanced
         // upper-triangle entries, exactly as TADLib's
         // `triu(matrix(balance=..., sparse=True).fetch(chrom))`).
-        let mut data: BTreeMap<String, BTreeMap<u64, BTreeMap<String, Chrom>>> = BTreeMap::new();
+        let mut data: BTreeMap<String, ChromTasks> = BTreeMap::new();
         for &(res, ref rep, ref path) in datasets {
             let cool = open_dataset(res, path)?;
             let weight = match balance {
@@ -189,7 +192,7 @@ impl Genome {
                 c.compute_di();
                 seqs.extend(c.train_data());
             }
-            let hmm = Rc::new(Chrom::train_hmm(&seqs));
+            let hmm = Arc::new(Chrom::train_hmm(&seqs));
             for chrom in &self.chrom_order {
                 if self.exclude.contains(chrom) {
                     continue;
@@ -199,32 +202,75 @@ impl Genome {
                     .and_then(|m| m.get_mut(&res))
                     .and_then(|m| m.get_mut(rep))
                     .expect("learning: missing chrom dataset")
-                    .set_hmm(Rc::clone(&hmm));
+                    .set_hmm(Arc::clone(&hmm));
             }
         }
     }
 
     /// TADLib hitad `Genome.callHierDomain`: hierarchical domain calling on
-    /// every chromosome, replicate consensus per (chrom, resolution), and
-    /// the minimum-resolution results merged in chromosome file order.
-    /// Requires [`Genome::learning`] first. Sets `results`.
-    pub fn call_domains(&mut self) {
-        // One shared maxCore score cache across every (chrom, res, rep) in
-        // processing order: TADLib's `def maxCore(self, cache={})` mutable
-        // default argument, shared by all chromosomes of the CLI's single
-        // worker process (see `Chrom::max_core`). Cross-chromosome key
-        // collisions reuse the earlier chromosome's score — that is
-        // TADLib's real behavior.
+    /// every chromosome. Each chromosome gets its own private maxCore score
+    /// cache shared by its (resolution, replicate) tasks in order; no cache is
+    /// shared across chromosomes. Replicates are merged per (chrom,
+    /// resolution), and the minimum-resolution results are kept in chromosome
+    /// file order. Requires [`Genome::learning`] first. Sets `results`.
+    pub fn call_domains(&mut self) -> Result<()> {
+        self.call_domains_with_threads(1)
+    }
+
+    /// Run every (resolution, replicate) task of one chromosome with a
+    /// chromosome-local maxCore score cache, in dataset metadata order.
+    fn call_chrom_tasks(by_res: &mut ChromTasks, task_order: &[(u64, String)]) {
         let mut score_cache = BTreeMap::new();
-        for chrom in self.chrom_order.clone() {
-            if let Some(by_res) = self.data.get_mut(&chrom) {
-                for by_rep in by_res.values_mut() {
-                    for c in by_rep.values_mut() {
-                        c.call_hier_domain_with_cache(&mut score_cache);
-                    }
-                }
+        for (res, rep) in task_order {
+            if let Some(chrom) = by_res.get_mut(res).and_then(|by_rep| by_rep.get_mut(rep)) {
+                chrom.call_hier_domain_with_cache(&mut score_cache);
             }
         }
+    }
+
+    /// TADLib hitad `Genome.callHierDomain` with up to `threads` worker
+    /// threads. Chromosomes are independent; the result does not depend on
+    /// the thread count.
+    pub fn call_domains_with_threads(&mut self, threads: usize) -> Result<()> {
+        let threads = threads.max(1);
+        let task_order = dataset_order(&self.datasets);
+        let pool = if threads > 1 {
+            Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .map_err(|e| {
+                        Error::InvalidInput(format!("could not create HiTAD worker pool: {e}"))
+                    })?,
+            )
+        } else {
+            None
+        };
+        let mut data = std::mem::take(&mut self.data);
+        let mut groups: Vec<(String, ChromTasks)> = self
+            .chrom_order
+            .iter()
+            .filter_map(|chrom| data.remove(chrom).map(|by_res| (chrom.clone(), by_res)))
+            .collect();
+
+        if let Some(pool) = pool {
+            use rayon::prelude::*;
+            pool.install(|| {
+                groups
+                    .par_iter_mut()
+                    .for_each(|(_, by_res)| Self::call_chrom_tasks(by_res, &task_order));
+            });
+        } else {
+            for (_, by_res) in groups.iter_mut() {
+                Self::call_chrom_tasks(by_res, &task_order);
+            }
+        }
+
+        for (chrom, by_res) in groups {
+            data.insert(chrom, by_res);
+        }
+        self.data = data;
+
         let mut results = Vec::new();
         for chrom in &self.chrom_order {
             let Some(by_res) = self.data.get(chrom) else {
@@ -232,7 +278,8 @@ impl Genome {
             };
             let mut min: Option<(u64, Vec<Domain>)> = None;
             for (&res, reps) in by_res {
-                let merged = multi_reps(chrom, res, reps);
+                let order = replicate_order(&task_order, res);
+                let merged = multi_reps(chrom, res, reps, &order);
                 if min.as_ref().is_none_or(|(r, _)| res < *r) {
                     min = Some((res, merged));
                 }
@@ -242,6 +289,7 @@ impl Genome {
             }
         }
         self.results = results;
+        Ok(())
     }
 
     /// DI track rows (chrom, start, end, DI) for one dataset in cooler
@@ -279,72 +327,42 @@ impl Genome {
     }
 }
 
-/// TADLib hitad `MultiReps.callDomain`, single-replicate path only:
-/// `getDomainList` (domains >= 3*res) -> `DomainSet` tree ->
-/// `_correctDomainTree` (child bounds snap to parent bounds within 2*res)
-/// -> `hierFormat` (levels rebuilt from containment).
-// ponytail: single-rep identity path; port repAligner when a multi-replicate
-// fixture exists to validate it against
-fn multi_reps(chrom: &str, res: u64, reps: &BTreeMap<String, Chrom>) -> Vec<Domain> {
-    if reps.len() > 1 {
-        unimplemented!("multi-replicate hitad consensus (MultiReps/repAligner) is not ported");
-    }
-    let (label, rep) = reps.iter().next().unwrap();
-    // getDomainList: [chrom, start, end, level], dropping domains < 3*res
-    let mut domainlist: Vec<Domain> = Vec::new();
-    for region in rep.hier_domains.values() {
-        for d in region {
-            if d[1] - d[0] >= 3.0 * res as f64 {
-                domainlist.push((
-                    chrom.to_string(),
-                    d[0] as usize,
-                    d[1] as usize,
-                    d[3] as usize,
-                ));
-            }
+/// Unique (resolution, replicate) tasks in metadata order. Ordered maps are
+/// used for lookup, but must not reorder either cached scoring or consensus.
+fn dataset_order(datasets: &[Dataset]) -> Vec<(u64, String)> {
+    let mut seen = BTreeSet::new();
+    let mut order = Vec::new();
+    for (res, rep, _) in datasets {
+        if seen.insert((*res, rep.clone())) {
+            order.push((*res, rep.clone()));
         }
     }
-    let set = DomainSet::new(label, &domainlist, res as usize);
-    let mut pool: BTreeSet<Region> = BTreeSet::new();
-    for (d, node) in &set.domains {
-        correct_domain_tree(d, node, &mut pool, res as usize, None, None, None);
-    }
-    let regions: Vec<Region> = pool.into_iter().collect();
-    hier_format(&regions)
+    order
 }
 
-/// TADLib hitad `MultiReps._correctDomainTree`: collect every tree domain,
-/// snapping a child's start (end) to the parent's start (end) when within
-/// 2*res. `cur` carries the ORIGINAL parent bounds (Python compares against
-/// those) while `ref_s`/`ref_e` carry the parent's snapped bounds.
-fn correct_domain_tree(
-    d: &Domain,
-    node: &Node,
-    pool: &mut BTreeSet<Region>,
-    res: usize,
-    cur: Option<&Domain>,
-    ref_s: Option<usize>,
-    ref_e: Option<usize>,
-) {
-    let (chrom, mut start, mut end, _) = (d.0.clone(), d.1, d.2, d.3);
-    if let (Some(cur), Some(rs), Some(re)) = (cur, ref_s, ref_e) {
-        // start - cur.start <= 2*res, cur.end - end <= 2*res
-        if start <= cur.1 + 2 * res {
-            start = rs;
-        }
-        if cur.2 <= end + 2 * res {
-            end = re;
-        }
-    }
-    pool.insert((chrom, start, end));
-    for (child, cnode) in &node.children {
-        correct_domain_tree(child, cnode, pool, res, Some(d), Some(start), Some(end));
-    }
+fn replicate_order(task_order: &[(u64, String)], res: u64) -> Vec<String> {
+    task_order
+        .iter()
+        .filter(|(task_res, _)| *task_res == res)
+        .map(|(_, rep)| rep.clone())
+        .collect()
+}
+
+/// TADLib hitad `MultiReps.callDomain`.
+fn multi_reps(
+    chrom: &str,
+    res: u64,
+    reps: &BTreeMap<String, Chrom>,
+    order: &[String],
+) -> Vec<Domain> {
+    multirep::call_domain(chrom, res, reps, order)
 }
 
 /// Open the `.cool`/`.mcool` of one dataset row at `res` (a `.mcool` needs
 /// the dataset's resolution to select the cooler).
 fn open_dataset(res: u64, path: &str) -> Result<Cooler> {
+    // Cooler URIs may name a resolution group (path.mcool::resolutions/5000).
+    let path = path.split("::").next().unwrap_or(path);
     if path.ends_with(".mcool") {
         let mcool = Mcool::open(path)?;
         mcool.cooler(res)
@@ -354,5 +372,34 @@ fn open_dataset(res: u64, path: &str) -> Result<Cooler> {
         Err(Error::InvalidInput(format!(
             "dataset path must be a .cool or .mcool file: {path}"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dataset_order, replicate_order, Dataset};
+
+    #[test]
+    fn dataset_order_preserves_metadata_order_and_deduplicates_tasks() {
+        let datasets: Vec<Dataset> = vec![
+            (5_000, "rep-b".into(), "b.cool".into()),
+            (5_000, "rep-a".into(), "a.cool".into()),
+            (10_000, "rep-c".into(), "c.cool".into()),
+            (5_000, "rep-b".into(), "replacement.cool".into()),
+        ];
+
+        let order = dataset_order(&datasets);
+        assert_eq!(
+            order,
+            vec![
+                (5_000, "rep-b".to_string()),
+                (5_000, "rep-a".to_string()),
+                (10_000, "rep-c".to_string()),
+            ]
+        );
+        assert_eq!(
+            replicate_order(&order, 5_000),
+            vec!["rep-b".to_string(), "rep-a".to_string()]
+        );
     }
 }

@@ -10,6 +10,16 @@ use clap::Parser;
 
 use cooler_rs::hitad::{Dataset, Genome, DEFAULT_MAXSIZE, DEFAULT_MIN_CHROM_SIZE};
 
+fn parse_threads(s: &str) -> Result<usize, String> {
+    let n: usize = s
+        .parse()
+        .map_err(|_| "expected a positive integer".to_string())?;
+    if n == 0 {
+        return Err("must be at least 1".to_string());
+    }
+    Ok(n)
+}
+
 /// Call hierarchical domains genome-wide (TADLib hitad port).
 #[derive(Debug, Parser)]
 pub struct HitadArgs {
@@ -33,6 +43,14 @@ pub struct HitadArgs {
     /// Maximum domain size (bp)
     #[arg(long, default_value_t = DEFAULT_MAXSIZE)]
     pub maxsize: u64,
+    /// Number of worker threads for per-chromosome domain calling
+    #[arg(
+        short = 'p',
+        long = "cpu-core",
+        default_value_t = 1,
+        value_parser = parse_threads
+    )]
+    pub cpu_core: usize,
 }
 
 /// Parse the hitad metadata file (TADLib `datasets_convert`): 'res:N' lines
@@ -100,7 +118,8 @@ pub fn run(args: HitadArgs) -> cooler_rs::Result<()> {
     genome.learning();
     log::info!(" HMM training done ({:.1?})", t0.elapsed());
 
-    genome.call_domains();
+    log::info!(" Calling domains with {} thread(s)", args.cpu_core);
+    genome.call_domains_with_threads(args.cpu_core)?;
     log::info!(
         " Called {} hierarchical domains ({:.1?})",
         genome.results.len(),

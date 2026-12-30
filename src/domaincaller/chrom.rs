@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::f64::consts::PI;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use ndarray::{s, Array2};
 use sprs::{CsMat, TriMat};
@@ -118,8 +118,8 @@ pub struct Chrom {
     /// Directionality index per bin, after `call_domains`.
     pub dis: Vec<f64>,
     region_dis: BTreeMap<(usize, usize), Vec<f64>>,
-    gapbins: HashSet<usize>,
-    hmm: Option<Rc<HiddenMarkovModel>>,
+    pub(crate) gapbins: HashSet<usize>,
+    hmm: Option<Arc<HiddenMarkovModel>>,
     min_domains: BTreeMap<(usize, usize), Vec<[f64; 4]>>,
     /// Final domains: `[start_bp, end_bp, noise, level]`.
     pub domains: Vec<[f64; 4]>,
@@ -513,8 +513,8 @@ impl Chrom {
 
     /// Attach a pre-trained HMM before decoding (TADLib `Genome.learning`
     /// writes the shared model back into every cached `Chrom`). Passing
-    /// `Rc::clone` of one model lets every chromosome share it.
-    pub fn set_hmm(&mut self, hmm: Rc<HiddenMarkovModel>) {
+    /// `Arc::clone` of one model lets every chromosome share it across threads.
+    pub fn set_hmm(&mut self, hmm: Arc<HiddenMarkovModel>) {
         self.hmm = Some(hmm);
     }
 
@@ -757,7 +757,7 @@ impl Chrom {
     pub fn call_domains(&mut self) {
         self.compute_di();
         let seqs = self.train_data();
-        let hmm = Rc::new(Self::train_hmm(&seqs));
+        let hmm = Arc::new(Self::train_hmm(&seqs));
         self.hmm = Some(hmm);
         self.call_with_hmm();
     }
@@ -930,13 +930,12 @@ impl Chrom {
     /// gap-free region, cached TAD scores + `maxscorepath`, then the
     /// `MINSIZE * res` filter. Sets `max_domains`.
     ///
-    /// `cache` mirrors TADLib's `def maxCore(self, cache={})` **mutable
-    /// default argument**: one dict shared by every `maxCore` call in the
-    /// same process, so a whole-genome run reuses earlier chromosomes'
-    /// scores whenever two chromosomes have domains at the same
-    /// `(start, end)` bp pair. That cross-chromosome reuse is TADLib's real
-    /// CLI behavior and shapes its reference output, so the shared cache
-    /// must be threaded through in chromosome order.
+    /// `cache` contains stable scores for this chromosome's `maxCore` work.
+    /// TADLib's `def maxCore(self, cache={})` shares one mutable default dict
+    /// across calls, so its CLI can reuse scores across chromosomes for equal
+    /// `(start, end)` pairs. This port isolates caches per chromosome because
+    /// the key omits chromosome identity; output parity with runs relying on
+    /// Python's cross-chromosome cache reuse remains unresolved.
     fn max_core(&mut self, cache: &mut BTreeMap<(usize, usize), f64>) {
         let mut max_domains: BTreeMap<(usize, usize), Vec<[f64; 4]>> = BTreeMap::new();
         for (&region, rdomains) in &self.min_domains {
@@ -1071,10 +1070,9 @@ impl Chrom {
     /// iterative bottom-domain refinement, TAD separation (`maxCore`),
     /// hierarchy resolution (`fineDomain`) and boundary refinement
     /// (`preciseBound`). Requires `set_hmm` + `set_maxapart` beforehand.
-    /// Uses a private score cache, i.e. a fresh single-chromosome process
-    /// (TADLib `maxCore`'s default); whole-genome runs must use
-    /// [`Chrom::call_hier_domain_with_cache`] to share the cache across
-    /// chromosomes like the CLI's single worker process does.
+    /// Uses a private score cache (single-chromosome semantics). Whole-genome
+    /// runs use `Genome::call_domains`, which gives each chromosome its own
+    /// cache and can run chromosomes in parallel.
     pub fn call_hier_domain(&mut self) {
         let mut cache = BTreeMap::new();
         self.call_hier_domain_with_cache(&mut cache);
@@ -1214,4 +1212,16 @@ fn percentile(data: &[f64], q: f64) -> f64 {
     }
     let frac = pos - lo as f64;
     a[lo] * (1.0 - frac) + a[hi] * frac
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chrom_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Chrom>();
+        assert_send::<HiddenMarkovModel>();
+    }
 }

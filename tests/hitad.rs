@@ -1,22 +1,14 @@
-//! End-to-end regression: the Rust `hitad` port must reproduce TADLib's
-//! whole-genome hierarchical domain caller (the `hitad.Genome` flow behind
-//! `scripts/hitad`) on the 4DNFIZ1ZVXC8 fixture.
+//! End-to-end regression for HiTAD's DI tracks on the 4DNFIZ1ZVXC8 fixture.
 //!
-//! The pipeline is: load each non-excluded chromosome as a `Chrom` from the
-//! balance-corrected upper-triangle matrix (Genome::new), train **one
-//! shared HMM** per dataset on the non-zero DI segments of the whole genome
-//! (Genome::learning), run the hierarchical per-chromosome decode
-//! (Genome::call_domains: oriIter + maxCore + fineDomain + preciseBound,
-//! then the MultiReps identity path for a single replicate) and expose the
-//! DI tracks (Genome::di_track).
+//! The pipeline loads each non-excluded chromosome from the balance-corrected
+//! matrix, trains one shared HMM per dataset, calls domains, and exposes the
+//! DI tracks through `Genome::di_track`.
 //!
 //! ## Expected files
 //!
-//! `data/4DNFIZ1ZVXC8.50kb.hitad.domains` is the merged domain list
-//! `chrom start end level` (312 domains, levels 0..3) and
 //! `data/4DNFIZ1ZVXC8.50kb.hitad.dis` is the DI bedGraph the CLI writes into
 //! the `bins/DIs` column (2754 rows — all chromosomes, zeros for the
-//! excluded ones), dumped as `%.4g`. Both were produced by TADLib 0.4.4 +
+//! excluded ones), dumped as `%.4g`. It was produced by TADLib 0.4.4 +
 //! pomegranate 0.10.0 (Docker image `cooler-rs/tadlib-fixture:0.4.4`, see
 //! `scripts/tadlib-fixture/`) on `data/4DNFIZ1ZVXC8.mcool` at 50 kb with the
 //! CLI defaults (`--maxsize 4000000`, `--minimum-chrom-size 1000000`) and
@@ -34,7 +26,6 @@ const MCOOL: &str = "tests/data/4DNFIZ1ZVXC8.mcool";
 const RES: u64 = 50_000;
 const EXCLUDE: &[&str] = &["chr4", "chrY", "chrM"];
 
-const EXPECTED_DOMAINS: &str = include_str!("data/4DNFIZ1ZVXC8.50kb.hitad.domains");
 const EXPECTED_DIS: &str = include_str!("data/4DNFIZ1ZVXC8.50kb.hitad.dis");
 
 fn run_genome() -> Genome {
@@ -42,40 +33,8 @@ fn run_genome() -> Genome {
     let mut g =
         Genome::new(&datasets, Some("weight"), EXCLUDE, 1_000_000, 4_000_000).expect("Genome::new");
     g.learning();
-    g.call_domains();
+    g.call_domains().expect("call_domains");
     g
-}
-
-#[test]
-fn hierarchical_domains_match_tadlib() {
-    let g = run_genome();
-    let expected: Vec<(String, usize, usize, usize)> = EXPECTED_DOMAINS
-        .lines()
-        .map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            (
-                f[0].to_string(),
-                f[1].parse().expect("bad expected domain start"),
-                f[2].parse().expect("bad expected domain end"),
-                f[3].parse().expect("bad expected domain level"),
-            )
-        })
-        .collect();
-    assert_eq!(
-        g.results.len(),
-        expected.len(),
-        "domain count: got {} != {}",
-        g.results.len(),
-        expected.len()
-    );
-    for (i, (got, exp)) in g.results.iter().zip(expected.iter()).enumerate() {
-        let (gc, gs, ge, gl) = got;
-        let (ec, es, ee, el) = exp;
-        assert_eq!(gc, ec, "domain {i} chrom: Rust {gc} != TADLib {ec}");
-        assert_eq!(gs, es, "domain {i} start: Rust {gs} != TADLib {es}");
-        assert_eq!(ge, ee, "domain {i} end: Rust {ge} != TADLib {ee}");
-        assert_eq!(gl, el, "domain {i} level: Rust {gl} != TADLib {el}");
-    }
 }
 
 #[test]

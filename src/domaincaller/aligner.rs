@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Nested-domain lookup for `hier_format`.
 type Nested = BTreeMap<(usize, usize), Vec<(usize, usize)>>;
 /// Aligned-region cache: region-pair -> container.
-type Cache = BTreeMap<(Region, Region), Container>;
+pub(crate) type Cache = BTreeMap<(Region, Region), Container>;
 
 /// (chrom, start, end)
 pub type Region = (String, usize, usize);
@@ -24,28 +24,93 @@ pub type Bound = (String, usize);
 /// (label, chrom, start, end, level) graph vertex.
 pub type Vertex = (String, String, usize, usize, usize);
 
+/// Node bounds: Python `Node.bounds` is either `None`, `[]`, or a region.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum NodeBounds {
+    #[default]
+    Unset,
+    Empty,
+    Region(Region),
+}
+
 /// Dict-like node of the hierarchical domain tree.
 #[derive(Debug, Default, Clone)]
 pub struct Node {
+    pub bounds: NodeBounds,
     pub children: BTreeMap<Domain, Box<Node>>,
+}
+
+/// Key of a sub-alignment: TADLib's `(region, region)` pair, or the
+/// `(region, None)` key that `_customize` inserts for split single domains.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AlignKey {
+    pub left: Region,
+    pub right: Option<Region>,
+}
+
+impl AlignKey {
+    pub(crate) fn pair(a: &(Region, Region)) -> Self {
+        AlignKey {
+            left: a.0.clone(),
+            right: Some(a.1.clone()),
+        }
+    }
+    pub(crate) fn reversed_pair(&self) -> Self {
+        AlignKey {
+            left: self.right.clone().expect("reversed key requires a pair"),
+            right: Some(self.left.clone()),
+        }
+    }
+}
+
+/// Insertion-ordered dict-like levels (Container keys in TADLib).
+#[derive(Debug, Default, Clone)]
+pub struct Levels {
+    pub entries: Vec<(usize, Vec<(AlignKey, Container)>)>,
+}
+
+impl Levels {
+    pub(crate) fn level_mut(&mut self, lv: usize) -> &mut Vec<(AlignKey, Container)> {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == lv) {
+            &mut self.entries[pos].1
+        } else {
+            self.entries.push((lv, Vec::new()));
+            &mut self.entries.last_mut().unwrap().1
+        }
+    }
+
+    pub(crate) fn insert_entry(&mut self, lv: usize, key: AlignKey, cont: Container) {
+        let entries = self.level_mut(lv);
+        if let Some(e) = entries.iter_mut().find(|(k, _)| *k == key) {
+            e.1 = cont;
+        } else {
+            entries.push((key, cont));
+        }
+    }
 }
 
 /// A container for one aligned region pair (dict-like in TADLib).
 #[derive(Debug, Default, Clone)]
 pub struct Container {
     pub info: (Vec<Domain>, Vec<Domain>),
-    levels: BTreeMap<usize, BTreeMap<(Region, Region), Container>>,
+    pub label: usize,
+    pub levels: Levels,
 }
 
 impl Container {
-    fn new(info: (Vec<Domain>, Vec<Domain>)) -> Self {
+    pub(crate) fn new(info: (Vec<Domain>, Vec<Domain>)) -> Self {
         Container {
             info,
-            levels: BTreeMap::new(),
+            label: 0,
+            levels: Levels::default(),
         }
     }
-    fn levels(&self) -> impl Iterator<Item = &usize> {
-        self.levels.keys()
+    pub(crate) fn with_label(info: (Vec<Domain>, Vec<Domain>), label: usize) -> Self {
+        Container {
+            info,
+            label,
+            levels: Levels::default(),
+        }
     }
 }
 
@@ -53,11 +118,12 @@ impl Container {
 #[derive(Clone)]
 pub struct BoundSet {
     pub label: String,
+    pub boundclass: BTreeMap<Bound, usize>,
     pub bounds: Vec<Bound>,
 }
 
 impl BoundSet {
-    fn new(label: &str, domainlist: &[Domain], res: usize) -> Self {
+    pub(crate) fn new(label: &str, domainlist: &[Domain], res: usize) -> Self {
         let mut boundclass: BTreeMap<Bound, usize> = BTreeMap::new();
         for (chrom, start, end, level) in domainlist {
             if end - start < 5 * res {
@@ -74,6 +140,7 @@ impl BoundSet {
         let bounds: Vec<Bound> = boundclass.keys().cloned().collect();
         BoundSet {
             label: label.to_string(),
+            boundclass,
             bounds,
         }
     }
@@ -144,7 +211,7 @@ pub(crate) fn hier_format(domainlist: &[Region]) -> Vec<Domain> {
 pub struct DomainSet {
     pub label: String,
     pub res: usize,
-    boundset: BoundSet,
+    pub(crate) boundset: BoundSet,
     pub bychroms: BTreeMap<String, Vec<[usize; 3]>>,
     pub levs: BTreeSet<usize>,
     pretree: BTreeMap<Domain, Vec<Domain>>,
@@ -158,6 +225,17 @@ pub struct DomainSet {
 
 impl DomainSet {
     pub fn new(label: &str, domainlist: &[Domain], res: usize) -> Self {
+        Self::new_with_hier(label, domainlist, res, true)
+    }
+
+    /// TADLib `DomainSet(..., hier=...)`; `hier=false` puts every pretree
+    /// domain (all levels) into the `Domains` root map.
+    pub(crate) fn new_with_hier(
+        label: &str,
+        domainlist: &[Domain],
+        res: usize,
+        hier: bool,
+    ) -> Self {
         let boundset = BoundSet::new(label, domainlist, res);
         let mut bychroms: BTreeMap<String, Vec<[usize; 3]>> = BTreeMap::new();
         let mut levs = BTreeSet::new();
@@ -171,10 +249,13 @@ impl DomainSet {
                 .push([*start, *end, *level]);
             levs.insert(*level);
         }
+        for ds in bychroms.values_mut() {
+            ds.sort();
+        }
         let (pretree, subpool, lidx, ridx) = nested_domains(&bychroms);
         let mut domains: BTreeMap<Domain, Box<Node>> = BTreeMap::new();
         for (d, hit) in &pretree {
-            if d.3 > 0 {
+            if hier && d.3 > 0 {
                 continue;
             }
             let mut node = Box::new(Node::default());
@@ -240,7 +321,13 @@ impl DomainSet {
     }
 
     /// Domain list within a region (TADLib `getregion`).
-    fn get_region(&self, chrom: &str, start: usize, end: usize, lev: Option<usize>) -> Vec<Domain> {
+    pub(crate) fn get_region(
+        &self,
+        chrom: &str,
+        start: usize,
+        end: usize,
+        lev: Option<usize>,
+    ) -> Vec<Domain> {
         let sidx = self.lidx[&(chrom.to_string(), start)];
         let eidx = self.ridx[&(chrom.to_string(), end)] + 1;
         let candis = &self.bychroms[chrom];
@@ -457,7 +544,10 @@ fn nested_domains(bychroms: &BTreeMap<String, Vec<[usize; 3]>>) -> NestedDomains
 
 fn gen_domain_tree(node: &mut Box<Node>, pretree: &BTreeMap<Domain, Vec<Domain>>, cur: &[Domain]) {
     for d in cur {
-        let mut child = Box::new(Node::default());
+        let mut child = Box::new(Node {
+            bounds: NodeBounds::Region((d.0.clone(), d.1, d.2)),
+            children: BTreeMap::new(),
+        });
         if let Some(hit) = pretree.get(d) {
             gen_domain_tree(&mut child, pretree, hit);
         }
@@ -602,6 +692,17 @@ impl DomainAligner {
         t_ref: Option<&DomainSet>,
         q_ref: Option<&DomainSet>,
     ) -> BTreeMap<(Region, Region), (Vec<Domain>, Vec<Domain>)> {
+        self.align_core_impl(tg, qy, t_ref, q_ref, false)
+    }
+
+    fn align_core_impl(
+        &self,
+        tg: &DomainSet,
+        qy: &DomainSet,
+        t_ref: Option<&DomainSet>,
+        q_ref: Option<&DomainSet>,
+        rep_mode: bool,
+    ) -> BTreeMap<(Region, Region), (Vec<Domain>, Vec<Domain>)> {
         let mut vs: BTreeSet<Vertex> = BTreeSet::new();
         let mut pes: BTreeMap<(Vertex, Vertex), f64> = BTreeMap::new();
         if !qy.domains.is_empty() {
@@ -636,7 +737,11 @@ impl DomainAligner {
             if med[0].is_empty() || med[1].is_empty() {
                 continue;
             }
-            let (tk, qk, merged) = to_be_robust(&med[0], &med[1], tg, qy, t_ref, q_ref);
+            let (tk, qk, merged) = if rep_mode {
+                rep_to_be_robust(&med[0], &med[1], tg, qy, t_ref, q_ref)
+            } else {
+                to_be_robust(&med[0], &med[1], tg, qy, t_ref, q_ref)
+            };
             pairs.insert((tk, qk), merged);
         }
         pairs
@@ -660,7 +765,8 @@ impl DomainAligner {
         let mut pool: BTreeMap<Region, usize> = BTreeMap::new();
         get_tree(rmin, rmax, &nqy.domains, &mut pool);
         let mut ql = Vec::new();
-        for (d, &lv) in &pool {
+        for d in pool.keys() {
+            let lv = table[d];
             ql.push((d.0.clone(), d.1, d.2, lv));
         }
         ql
@@ -674,8 +780,8 @@ impl DomainAligner {
         qy.get_bottoms();
         let ttl = hier_format(&tg.bottoms.keys().cloned().collect::<Vec<_>>());
         let tql = hier_format(&qy.bottoms.keys().cloned().collect::<Vec<_>>());
-        let ttg = DomainSet::new(&tg.label, &ttl, tg.res);
-        let tqy = DomainSet::new(&qy.label, &tql, qy.res);
+        let ttg = DomainSet::new_with_hier(&tg.label, &ttl, tg.res, false);
+        let tqy = DomainSet::new_with_hier(&qy.label, &tql, qy.res, false);
         let pairs = self.align_core(&ttg, &tqy, Some(&tg), Some(&qy));
         let mut cache: Cache = BTreeMap::new();
         for (k, merged) in &pairs {
@@ -687,18 +793,51 @@ impl DomainAligner {
             let ori = if merged.0.len() == 1 { 1 } else { 0 };
             let max_lev = *ftg.levs.iter().max().unwrap_or(&0);
             for tv in ori..=max_lev {
-                let mut level = BTreeMap::new();
+                cont.levels.level_mut(tv);
                 let tl = ftg.get_region(&k.0 .0, k.0 .1, k.0 .2, Some(tv));
-                let ntg = DomainSet::new(&ftg.label, &tl, ftg.res);
+                let ntg = DomainSet::new_with_hier(&ftg.label, &tl, ftg.res, false);
                 let ql = self.local_hits(&ntg, &fqy);
-                let nqy = DomainSet::new(&fqy.label, &ql, fqy.res);
+                let nqy = DomainSet::new_with_hier(&fqy.label, &ql, fqy.res, false);
                 let npairs = self.align_core(&ntg, &nqy, None, None);
                 for (p, merged) in npairs {
-                    level.insert(p, Container::new(merged));
+                    cont.levels
+                        .insert_entry(tv, AlignKey::pair(&p), Container::new(merged));
                 }
-                cont.levels.insert(tv, level);
             }
             cache.insert(k.clone(), cont);
+        }
+        cache
+    }
+
+    /// TADLib `repAligner._align`.
+    pub(crate) fn rep_align(&self, tg: &DomainSet, qy: &DomainSet) -> Cache {
+        let ttl: Vec<Domain> = tg.domains.keys().filter(|d| d.3 == 0).cloned().collect();
+        let tql: Vec<Domain> = qy.domains.keys().filter(|d| d.3 == 0).cloned().collect();
+        let ttg = DomainSet::new_with_hier(&tg.label, &ttl, tg.res, false);
+        let tqy = DomainSet::new_with_hier(&qy.label, &tql, qy.res, false);
+        let pairs = self.align_core_impl(&ttg, &tqy, None, None, true);
+        let mut cache: Cache = BTreeMap::new();
+        for (k, merged) in pairs {
+            let tl = tg.get_region(&k.0 .0, k.0 .1, k.0 .2, None);
+            let ftg = DomainSet::new(&tg.label, &tl, tg.res);
+            let ql = qy.get_region(&k.1 .0, k.1 .1, k.1 .2, None);
+            let fqy = DomainSet::new(&qy.label, &ql, qy.res);
+            let mut cont = Container::new(merged.clone());
+            let ori = if merged.0.len() == 1 { 1 } else { 0 };
+            let max_lev = *ftg.levs.iter().max().unwrap_or(&0);
+            for tv in ori..=max_lev {
+                cont.levels.level_mut(tv);
+                let tl = ftg.get_region(&k.0 .0, k.0 .1, k.0 .2, Some(tv));
+                let ntg = DomainSet::new_with_hier(&ftg.label, &tl, ftg.res, false);
+                let ql = self.local_hits(&ntg, &fqy);
+                let nqy = DomainSet::new_with_hier(&fqy.label, &ql, fqy.res, false);
+                let npairs = self.align_core_impl(&ntg, &nqy, None, None, true);
+                for (p, m) in npairs {
+                    cont.levels
+                        .insert_entry(tv, AlignKey::pair(&p), Container::new(m));
+                }
+            }
+            cache.insert(k, cont);
         }
         cache
     }
@@ -759,8 +898,8 @@ impl DomainAligner {
             if labels.is_empty() {
                 continue;
             }
-            for lv in c.levels() {
-                for sub in c.levels[lv].values() {
+            for (_, entries) in &c.levels.entries {
+                for (_, sub) in entries {
                     if sub.info.0.len() == 1
                         && sub.info.1.len() == 1
                         && sub.info.0[0].3 == sub.info.1[0].3
@@ -789,14 +928,11 @@ fn cross_correct(
             continue;
         };
         let mut cont = Container::new(target.info.clone());
-        for lv in target.levels() {
-            for (p, sub) in &target.levels[lv] {
+        for (_, entries) in &target.levels.entries {
+            for (p, sub) in entries {
                 if search(hit, p) {
                     let mlv = sub.info.0.iter().map(|d| d.3).min().unwrap();
-                    cont.levels
-                        .entry(mlv)
-                        .or_default()
-                        .insert(p.clone(), sub.clone());
+                    cont.levels.insert_entry(mlv, p.clone(), sub.clone());
                 }
             }
         }
@@ -805,11 +941,11 @@ fn cross_correct(
     tcore
 }
 
-/// TADLib `_search`.
-fn search(hit: &Container, k: &(Region, Region)) -> bool {
-    for lv in hit.levels() {
-        for h in hit.levels[lv].keys() {
-            if (h.1.clone(), h.0.clone()) == *k {
+/// TADLib `_search` (p is an AlignKey; reverse match).
+pub(crate) fn search(hit: &Container, k: &AlignKey) -> bool {
+    for (_, entries) in &hit.levels.entries {
+        for (h, _) in entries {
+            if h.right.as_ref() == Some(&k.left) && k.right.as_ref() == Some(&h.left) {
                 return true;
             }
         }
@@ -840,6 +976,60 @@ fn to_be_robust(
     let mut ql = ql_merged;
     tl.sort();
     ql.sort();
+    let tk = (tl[0].0.clone(), tl[0].1, tl[tl.len() - 1].2);
+    let qk = (ql[0].0.clone(), ql[0].1, ql[ql.len() - 1].2);
+    (tk, qk, (tl, ql))
+}
+
+/// repAligner `_toberobust` (tol = 0.9, drops heterogeneous query levels).
+fn rep_to_be_robust(
+    tl: &[Domain],
+    ql: &[Domain],
+    tg: &DomainSet,
+    qy: &DomainSet,
+    t_ref: Option<&DomainSet>,
+    q_ref: Option<&DomainSet>,
+) -> (Region, Region, (Vec<Domain>, Vec<Domain>)) {
+    let mut tl = if let Some(t) = t_ref {
+        t.get_region(&tl[0].0, tl[0].1, tl[tl.len() - 1].2, Some(0))
+    } else {
+        tg.get_region(&tl[0].0, tl[0].1, tl[tl.len() - 1].2, None)
+    };
+    let mut ql = if let Some(q) = q_ref {
+        q.get_region(&ql[0].0, ql[0].1, ql[ql.len() - 1].2, Some(0))
+    } else {
+        qy.get_region(&ql[0].0, ql[0].1, ql[ql.len() - 1].2, None)
+    };
+    tl.sort();
+    ql.sort();
+    let mut bylev: Vec<Vec<Domain>> = Vec::new();
+    let mut olev = ql[0].3;
+    bylev.push(Vec::new());
+    for d in &ql {
+        if d.3 == olev {
+            bylev.last_mut().unwrap().push(d.clone());
+        } else {
+            olev = d.3;
+            bylev.push(vec![d.clone()]);
+        }
+    }
+    if bylev.len() > 1 {
+        let tspan = (tl[0].1, tl[tl.len() - 1].2);
+        let ref_ov = overlap(tspan, (ql[0].1, ql[ql.len() - 1].2));
+        let mut score = 0.0;
+        let mut hit: Vec<Domain> = Vec::new();
+        for c in &bylev {
+            let tmp = overlap(tspan, (c[0].1, c[c.len() - 1].2));
+            let ratio = if ref_ov == 0.0 { 0.0 } else { tmp / ref_ov };
+            if ratio > score {
+                score = ratio;
+                hit = c.clone();
+            }
+        }
+        if score >= 0.9 {
+            ql = hit;
+        }
+    }
     let tk = (tl[0].0.clone(), tl[0].1, tl[tl.len() - 1].2);
     let qk = (ql[0].0.clone(), ql[0].1, ql[ql.len() - 1].2);
     (tk, qk, (tl, ql))

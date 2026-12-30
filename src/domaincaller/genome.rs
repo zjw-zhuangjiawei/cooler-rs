@@ -15,7 +15,7 @@
 //! the `tests/data/4DNFIZ1ZVXC8.50kb.tadlib.{dis,domains}` pair the
 //! `tests/domaincaller.rs` regression compares against.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::cooler::Cooler;
 use crate::stats::HiddenMarkovModel;
@@ -31,7 +31,7 @@ pub struct Genome {
     /// Size of each included chromosome in base pairs (parallels `chroms`).
     pub chrom_sizes: Vec<u64>,
     data: Vec<Chrom>,
-    hmm: Option<Rc<HiddenMarkovModel>>,
+    hmm: Option<Arc<HiddenMarkovModel>>,
 }
 
 impl Genome {
@@ -100,7 +100,7 @@ impl Genome {
             c.compute_di();
             seqs.extend(c.train_data());
         }
-        self.hmm = Some(Rc::new(Chrom::train_hmm(&seqs)));
+        self.hmm = Some(Arc::new(Chrom::train_hmm(&seqs)));
     }
 
     /// TADLib `Genome.callDomains` + `outputDomain`: decode each chromosome
@@ -114,7 +114,7 @@ impl Genome {
             .expect("Genome::learning() must run before Genome::call_domains()");
         let mut out = Vec::new();
         for (c, name) in self.data.iter_mut().zip(&self.chroms) {
-            c.set_hmm(Rc::clone(hmm));
+            c.set_hmm(Arc::clone(hmm));
             c.call_with_hmm();
             for d in &c.domains {
                 if d[2] > 0.5 {
